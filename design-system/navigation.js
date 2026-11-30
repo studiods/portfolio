@@ -566,8 +566,11 @@
 
   const referrer = getReferrer();
   const ownerSelf =
-    attribution.source.toLowerCase() === 'owner' &&
-    attribution.medium.toLowerCase() === 'self';
+    (attribution.source.toLowerCase() === 'owner' &&
+    attribution.medium.toLowerCase() === 'self') ||
+    ['true','1'].includes((query.get('rt_owner_self') || '').toLowerCase()) ||
+    storage.get('portfolio_rt_explicit_owner_v2') === '1';
+  if (ownerSelf) storage.set('portfolio_rt_explicit_owner_v2','1');
 
   const baseParams = {
     rt_session_id: clip(realtimeSessionId),
@@ -608,6 +611,7 @@
   };
 
   const sendCollector = async (eventName, extra = {}) => {
+    const occurredAt = new Date().toISOString();
     try {
       await collectorReady;
       const config = window[COLLECTOR_GLOBAL];
@@ -615,7 +619,7 @@
 
       const payload = {
         event_name: eventName,
-        occurred_at: new Date().toISOString(),
+        occurred_at: occurredAt,
         page_url: clip(location.href, 500),
         user_agent: clip(navigator.userAgent || '', 300),
         ...baseParams,
@@ -681,6 +685,194 @@
   }, { passive: true });
 
   setTimeout(tick, 1000);
+
+
+  /* PORTFOLIO_BEHAVIOR_V2: first-party, bounded behavioral telemetry.
+     No cursor coordinates, input contents, IP, or cross-session fingerprint. */
+  const sequenceKey = 'portfolio_rt_page_sequence_v2';
+  const pageSequence = Math.min(10000, (Number(storage.get(sequenceKey)) || 0) + 1);
+  storage.set(sequenceKey, String(pageSequence));
+  const trackingVersion = 2;
+  const MAX_TRACK_MS = 30 * 60 * 1000;
+  const startAt = performance.now();
+  let clock = startAt;
+  let lastActionAt = startAt;
+  let foregroundMs = 0;
+  let activeMs = 0;
+  let maximumDepth = 0;
+  let pagePaused = false;
+  let stopped = false;
+  let timerId = null;
+  let lastCheckpoint = 0;
+  const milestones = new Set();
+  const sections = [];
+  let sectionNodesReady = false;
+  const cleanId = value => String(value || '').replace(/[^a-zA-Z0-9_./-]/g, '-').slice(0, 120);
+  const sectionKey = el => {
+    if (el.matches('.works-card')) {
+      const link = el.querySelector('a.works-card-title-link[href], a.works-card-media-link[href]');
+      if (link) return 'project:' + cleanId(new URL(link.href, location.href).pathname);
+    }
+    return 'section:' + cleanId(el.id || el.dataset.chapter || el.dataset.trackSection);
+  };
+  const initSections = () => {
+    if (sectionNodesReady) return;
+    sectionNodesReady = true;
+    const nodes = document.querySelectorAll('article.works-card, main section[id], body > section[id], section[data-track-section], section[data-chapter]');
+    for (const el of Array.from(nodes).slice(0, 80)) {
+      if (!el.id && !el.dataset.chapter && !el.dataset.trackSection && !el.matches('.works-card')) continue;
+      const key = sectionKey(el);
+      if (sections.some(s => s.key === key)) continue;
+      sections.push({el, key, ms:0, sent:0, visible:false});
+    }
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initSections, {once:true});
+  else initSections();
+  const viewDepth = () => {
+    const h = document.documentElement.scrollHeight;
+    if (!h) return 0;
+    return Math.min(100, Math.max(0, Math.round((Math.max(0, scrollY) + innerHeight) / h * 100)));
+  };
+  const snapshot = () => ({
+    rt_tracking_version: trackingVersion,
+    rt_page_sequence: pageSequence,
+    rt_foreground_seconds: Math.floor(foregroundMs / 1000),
+    rt_active_seconds: Math.floor(activeMs / 1000),
+    rt_scroll_depth: maximumDepth
+  });
+  const behavior = (name, extra = {}) => {
+    sendCollector(name, {...snapshot(), rt_event_id: randomId(), ...extra});
+  };
+  const focused = () => !document.hidden && document.hasFocus();
+  let wasForeground = !document.hidden;
+  let wasActive = focused();
+  const measure = () => {
+    const now = performance.now();
+    const dt = Math.max(0, Math.min(1500, now - clock));
+    const prevClock = clock;
+    clock = now;
+    if (pagePaused || stopped) return;
+    if (wasForeground) foregroundMs += dt;
+    if (wasActive) {
+      const eligible = Math.max(0, Math.min(dt, lastActionAt + 60000 - prevClock));
+      activeMs += eligible;
+      for (const s of sections) if (s.visible) s.ms += eligible;
+    }
+    wasForeground = !document.hidden;
+    wasActive = focused();
+    if (wasForeground) {
+      maximumDepth = Math.max(maximumDepth, viewDepth());
+      for (const s of sections) {
+        const r = s.el.getBoundingClientRect();
+        const overlap = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+        const horizontal = r.right > 0 && r.left < innerWidth;
+        s.visible = horizontal && r.height > 0 && overlap >= 0.5 * Math.min(r.height, innerHeight);
+      }
+    } else for (const s of sections) s.visible = false;
+  };
+  const reportSections = (force = false) => {
+    for (const s of sections) {
+      const seconds = Math.floor(s.ms / 1000);
+      if (seconds >= 3 && (s.sent === 0 || seconds - s.sent >= 10 || (force && seconds > s.sent))) {
+        s.sent = seconds;
+        behavior('portfolio_section_rt', {rt_section_id:s.key, rt_section_seconds:seconds, rt_reason:force?'flush':'exposure'});
+      }
+    }
+  };
+  const flush = (reason, exit = false) => {
+    if (stopped || pagePaused) return;
+    measure();
+    reportSections(true);
+    behavior(exit?'portfolio_exit_rt':'portfolio_activity_rt', {rt_reason:reason});
+  };
+  const onInput = event => {
+    if (!event.isTrusted || stopped || pagePaused) return;
+    const now = performance.now();
+    if (now-lastActionAt >= 1000) { measure(); lastActionAt = now; }
+  };
+  for (const type of ['scroll','pointerdown','keydown','touchstart','wheel']) {
+    window.addEventListener(type, onInput, {passive:true, capture:true});
+  }
+  document.addEventListener('click', event => {
+    if (!event.isTrusted || stopped || pagePaused) return;
+    const el = event.target instanceof Element ? event.target.closest('a[href], button[data-track-action]') : null;
+    if (!el) return;
+    measure();
+    lastActionAt = performance.now();
+    let action = 'navigation';
+    let placement = 'content';
+    let target = '';
+    const card = el.closest('.works-card');
+    if (el.closest('.work-shortcut')) placement = 'home_bottom_works';
+    else if (el.closest('.works-progress')) placement = 'works_chapter_nav';
+    else if (el.closest('nav.top, .top, [aria-label="Global navigation"]')) placement = 'global_nav';
+    else if (el.closest('footer, .portfolio-footer')) placement = 'footer';
+    else if (card) placement = el.matches('.works-card-title-link')?'project_title':'project_media';
+    if (el.matches('a[href]')) {
+      let url;
+      try { url = new URL(el.href, location.href); } catch (_) { return; }
+      if (url.protocol === 'mailto:') {action='email_click'; target='mailto';}
+      else if (url.protocol === 'tel:') {action='phone_click'; target='tel';}
+      else if (url.protocol === 'http:' || url.protocol === 'https:') {
+        if (/(^|\.)linkedin\.com$/i.test(url.hostname)) {action='linkedin_click'; target='linkedin.com';}
+        else if (url.origin === location.origin) {
+          if (el.hasAttribute('download') || /\.pdf$/i.test(url.pathname)) {action='resume_or_pdf_click'; target=el.matches('.resume-download-row')?'resume_pdf':'pdf';}
+          else {
+            target=cleanId(url.pathname) + (url.hash ? '#' + cleanId(url.hash.slice(1)) : '');
+            if (card) action='project_open';
+            else if (url.pathname===location.pathname && url.hash) action='section_jump';
+          }
+        } else {action='outbound_click'; target=cleanId(url.hostname);}
+      } else return;
+    } else {
+      action=cleanId(el.dataset.trackAction);
+      if (!action) return;
+    }
+    behavior('portfolio_click_rt', {rt_action:action, rt_placement:placement, rt_target_path:target, ...(card?{rt_section_id:sectionKey(card)}:{})});
+  }, {capture:true, passive:true});
+  document.addEventListener('visibilitychange', () => {
+    if (pagePaused || stopped) return;
+    if (document.hidden) flush('hidden');
+    else {clock=performance.now(); wasForeground=true; wasActive=focused(); lastActionAt=clock;}
+  }, {passive:true});
+  window.addEventListener('focus', () => {measure(); lastActionAt=performance.now();}, {passive:true});
+  window.addEventListener('blur', measure, {passive:true});
+  window.addEventListener('pagehide', event => {
+    flush(event.persisted?'bfcache':'pagehide', true);
+    pagePaused=true;
+    if (timerId !== null) clearInterval(timerId);
+    timerId=null;
+  }, {passive:true});
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted || stopped) return;
+    pagePaused=false; clock=performance.now(); lastActionAt=clock;
+    wasForeground=!document.hidden; wasActive=focused();
+    behavior('portfolio_activity_rt', {rt_reason:'bfcache_restore'});
+    startTimer();
+  }, {passive:true});
+  const step = () => {
+    if (pagePaused || stopped) return;
+    measure();
+    if (!document.hidden) {
+      for (const depth of [25,50,75,90,100]) if (maximumDepth>=depth && !milestones.has(depth)) {
+        milestones.add(depth);
+        behavior('portfolio_scroll_rt', {rt_scroll_depth:depth,rt_reason:'milestone'});
+      }
+      reportSections();
+      if (foregroundMs-lastCheckpoint >= 30000) {
+        lastCheckpoint=foregroundMs;
+        behavior('portfolio_activity_rt', {rt_reason:'checkpoint'});
+      }
+    }
+    if (performance.now()-startAt >= MAX_TRACK_MS) {
+      flush('tracking_cap');
+      stopped=true;
+      clearInterval(timerId); timerId=null;
+    }
+  };
+  const startTimer = () => {if (timerId===null) timerId=setInterval(step,1000);};
+  behavior('portfolio_activity_rt', {rt_reason:'start'});
+  startTimer();
 
   window.__portfolioRealtimeVisit = Object.freeze({
     measurementId: MEASUREMENT_ID,
