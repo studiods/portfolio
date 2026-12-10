@@ -572,6 +572,13 @@
     storage.get('portfolio_rt_explicit_owner_v2') === '1';
   if (ownerSelf) storage.set('portfolio_rt_explicit_owner_v2','1');
 
+  // Advisory classification; no access is blocked. Automation is not treated as a hiring signal.
+  const agent = navigator.userAgent || '';
+  const knownBot = /(?:Googlebot|bingbot|Yeti|NaverBot|GPTBot|OAI-SearchBot|ClaudeBot|Claude-SearchBot|CCBot|Bytespider)/i.test(agent);
+  const suspectedAutomation = !knownBot && (navigator.webdriver === true || /HeadlessChrome|PhantomJS/i.test(agent));
+  const trafficClass = ownerSelf ? 'owner' : knownBot ? 'known_bot' : suspectedAutomation ? 'suspected_automation' : 'human';
+
+
   const baseParams = {
     rt_session_id: clip(realtimeSessionId),
     rt_visit_id: clip(realtimeVisitId),
@@ -585,6 +592,7 @@
     rt_utm_term: clip(attribution.term),
     rt_utm_content: clip(attribution.content),
     rt_owner_self: ownerSelf ? '1' : '0',
+    rt_traffic_class: trafficClass,
     rt_screen: `${screen.width}x${screen.height}`,
     rt_viewport: `${innerWidth}x${innerHeight}`,
     rt_language: clip(navigator.language || ''),
