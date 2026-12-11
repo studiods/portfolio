@@ -1,6 +1,18 @@
 <!doctype html>
 <html lang="ko">
 <head>
+<script id="portfolio-link-access-guard">
+(function () {
+  var denied = ['next', 'nextsecurities'];
+  var blocked = Array.from(new URLSearchParams(location.search).entries()).some(function (entry) {
+    return entry[0].toLowerCase() === 'utm_source' && denied.indexOf(entry[1].toLowerCase().replace(/[\s_-]+/g, '')) !== -1;
+  });
+  if (!blocked) return;
+  document.documentElement.style.setProperty('display', 'none', 'important');
+  location.replace('/access-unavailable.html');
+})();
+</script>
+
 <!-- Google tag (gtag.js) -->
 <script async src="https://www.googletagmanager.com/gtag/js?id=G-GSNXK7LY0B"></script>
 <script>

@@ -1,6 +1,18 @@
 <!doctype html>
 <html lang="ko" data-inertia-scroll="true" style="scroll-behavior: auto;">
 <head>
+<script id="portfolio-link-access-guard">
+(function () {
+  var denied = ['next', 'nextsecurities'];
+  var blocked = Array.from(new URLSearchParams(location.search).entries()).some(function (entry) {
+    return entry[0].toLowerCase() === 'utm_source' && denied.indexOf(entry[1].toLowerCase().replace(/[\s_-]+/g, '')) !== -1;
+  });
+  if (!blocked) return;
+  document.documentElement.style.setProperty('display', 'none', 'important');
+  location.replace('/access-unavailable.html');
+})();
+</script>
+
 <!-- Google tag (gtag.js) -->
 <style id="hm-critical-first-paint">html,body{margin:0!important;min-height:100%!important;background:#000!important;color-scheme:dark}#top{background:#000!important}.hm-ds-hero__video{background:#000!important}body.himart-narrative-loading #live-main,body.hm-editorial-booting #live-main{opacity:0!important;visibility:hidden!important}body.hm-wide-himart-adapter:not(.hm-journey-geometry-ready) #journey .journey-flow-block{opacity:0!important;visibility:hidden!important}</style>
 <link rel="preload" href="./assets/movies/himart_02.mp4" as="video" type="video/mp4">
